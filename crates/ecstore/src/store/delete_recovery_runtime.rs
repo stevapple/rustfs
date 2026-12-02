@@ -48,6 +48,15 @@ const INVENTORY_INTERVAL: Duration = Duration::from_secs(30);
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(5);
 const ANTI_ENTROPY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PASS_START_BUDGET: Duration = Duration::from_secs(30);
+const ENV_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED: &str = "RUSTFS_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED";
+const DEFAULT_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED: bool = false;
+
+fn raw_discovery_enabled() -> bool {
+    rustfs_utils::get_env_bool(
+        ENV_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED,
+        DEFAULT_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED,
+    )
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct DeleteRecoveryKey {
@@ -578,6 +587,9 @@ impl RecoveryPass {
     }
 
     async fn discover(&mut self, store: &Arc<ECStore>, cancel: &CancellationToken) {
+        if !raw_discovery_enabled() {
+            return;
+        }
         // ECStore starts before the bucket metadata system is published. Do
         // not turn that bootstrap state into a deferred disk/bucket failure.
         if store.ctx.bucket_metadata_sys().is_none() {
@@ -832,6 +844,15 @@ async fn run_recovery(store: &Arc<ECStore>, cancel: &CancellationToken) {
 pub(super) fn start_delete_recovery(store: Arc<ECStore>, cancel: CancellationToken) {
     if !store.ctx.delete_recovery_hints().start(store.id) {
         return;
+    }
+    if !raw_discovery_enabled() {
+        tracing::info!(
+            event = EVENT_DELETE_RECOVERY_STATUS,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_DELETE_RECOVERY,
+            state = "raw_discovery_disabled",
+            "Delete recovery background raw discovery is disabled (set RUSTFS_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED=true to enable); foreground hint recovery remains active"
+        );
     }
     tokio::spawn(async move {
         let discovery = async {

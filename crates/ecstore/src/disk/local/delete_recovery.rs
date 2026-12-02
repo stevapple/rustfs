@@ -51,14 +51,38 @@ struct DiscoverySession {
 /// making a real folder prefix undeletable.
 const PLAIN_CHILDREN_PER_BUDGET_ENTRY: u32 = 64;
 
+/// Wall-clock step budget for background resumable discovery, strictly below
+/// `delete_recovery_runtime::DISCOVERY_BUDGET` (5s) so slow cold-tree steps
+/// return a valid continuation cursor early instead of timing out and resetting.
+const BACKGROUND_DISCOVERY_STEP_BUDGET: Duration = Duration::from_secs(3);
+
+/// Whether an entry name can be delete-recovery evidence (journal file or data
+/// directory marker). Inert regular files such as `xl.meta` and `part.1` can be
+/// skipped via `DirEntry::file_type()` without `symlink_metadata` / component walks.
+fn may_be_delete_evidence(name: &str) -> bool {
+    [PREPARED, STORAGE_FORMAT_FILE_BACKUP, DELETE_QUORUM_COMMITTED_FILE].contains(&name)
+        || [
+            DELETE_DATA_DIR_MARKER_PREFIX,
+            RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+            RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+        ]
+        .iter()
+        .any(|prefix| delete_transaction_marker_id(name, prefix).is_some())
+}
+
 impl DiscoverySession {
     /// Consume one bounded step, returning ownership only when traversal remains.
-    fn advance(self, limit: u32) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>)> {
-        self.advance_bounded(limit, super::super::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)
+    fn advance(self, limit: u32, should_stop: &dyn Fn() -> bool) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>)> {
+        self.advance_bounded(limit, super::super::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, should_stop)
             .map(|(transactions, next, _)| (transactions, next))
     }
 
-    fn advance_bounded(mut self, limit: u32, max_entries: u32) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>, u32)> {
+    fn advance_bounded(
+        mut self,
+        limit: u32,
+        max_entries: u32,
+        should_stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>, u32)> {
         if self.frames.is_empty() {
             match std::fs::read_dir(&self.root) {
                 Ok(entries) => self.frames.push((String::new(), entries)),
@@ -75,6 +99,7 @@ impl DiscoverySession {
         while !self.frames.is_empty()
             && transactions.len() < usize::try_from(limit).map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?
             && visited < max_entries
+            && !should_stop()
         {
             let (parent, entries) = self
                 .frames
@@ -107,6 +132,22 @@ impl DiscoverySession {
                 continue;
             }
             visited += 1;
+            if self.object.is_none() && !may_be_delete_evidence(&name) {
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                };
+                if ft.is_symlink() {
+                    return Err(std::io::Error::from(DiskError::InvalidPath));
+                }
+                if !ft.is_dir() && !ft.is_file() {
+                    return Err(std::io::Error::from(ErrorKind::InvalidData));
+                }
+                if ft.is_file() {
+                    continue;
+                }
+            }
             let relative = if parent.is_empty() {
                 name.clone()
             } else {
@@ -1377,9 +1418,16 @@ impl LocalDisk {
     ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
         let lease = os::acquire_namespace_mutation_lease_with_owner(path, None).await;
         self.validate_delete_discovery_owner(&session)?;
-        os::run_blocking_namespace_operation(lease, move || session.advance(limit))
-            .await
-            .map_err(|error| to_file_error(error).into())
+        // Run off the one-worker foreground lane (shared with GET metadata reads)
+        // and stop cooperatively on caller cancellation or step deadline so slow
+        // cold-tree walks return a continuation cursor instead of timing out.
+        let deadline = Instant::now() + BACKGROUND_DISCOVERY_STEP_BUDGET;
+        os::run_cancellable_blocking_namespace_operation_with_sync(lease, true, move |is_cancelled| {
+            let should_stop = || is_cancelled() || Instant::now() >= deadline;
+            session.advance(limit, &should_stop)
+        })
+        .await
+        .map_err(|error| to_file_error(error).into())
     }
 
     #[cfg(test)]
@@ -1406,8 +1454,8 @@ impl LocalDisk {
         self.validate_delete_discovery_owner(&session)?;
         // The blocking owner drops every directory handle even if the RPC waiter disappears.
         // A partial inventory is never evidence of absence and never enters DISCOVERY_SESSIONS.
-        os::run_blocking_namespace_operation(lease, move || {
-            let (transactions, next, visited) = session.advance_bounded(256, max_entries)?;
+        os::run_cancellable_blocking_namespace_operation_with_sync(lease, true, move |is_cancelled| {
+            let (transactions, next, visited) = session.advance_bounded(256, max_entries, is_cancelled)?;
             Ok(super::super::BoundedDeleteRecoveryDiscovery {
                 transactions: if next.is_none() { transactions } else { Vec::new() },
                 visited,

@@ -39,6 +39,7 @@ name: Build and Release
 on:
   push:
     tags: [ "*.*.*" ]
+    branches: [ "hotfix/1.0.7-delete-recovery-discovery" ]
   schedule:
     - cron: "13 1 * * *" # Nightly 01:13 UTC
   workflow_dispatch:
@@ -84,7 +85,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
-      should_publish: ${{ github.event_name != 'workflow_dispatch' || inputs.publish == true }}
+      should_publish: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
       build_type: ${{ steps.check.outputs.build_type }}
       version: ${{ steps.check.outputs.version }}
       short_sha: ${{ steps.check.outputs.short_sha }}
@@ -132,12 +133,13 @@ jobs:
               echo "📦 Release build detected: $tag_name"
             fi
           elif [[ "${{ github.event_name }}" == "schedule" ]] || \
-               [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            # Scheduled or manual build
+               [[ "${{ github.event_name }}" == "workflow_dispatch" ]] || \
+               [[ "${{ github.event_name }}" == "push" ]]; then
+            # Scheduled, manual, or hotfix branch build
             should_build=true
             build_type="development"
             version="dev-${short_sha}"
-            echo "⚡ Manual/scheduled build detected"
+            echo "⚡ Manual/scheduled/hotfix build detected"
           fi
 
           {
@@ -171,7 +173,7 @@ jobs:
         env:
           # via env, not interpolation: a dispatch input is free-form text and
           # would otherwise be pasted into the script for bash to evaluate.
-          RAW_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.platforms || 'all' }}
+          RAW_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.platforms || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && 'linux-x86_64-gnu' || 'all') }}
         run: |
           set -euo pipefail
 
@@ -191,7 +193,7 @@ jobs:
           all='{"include":[
             {"target_id":"linux-x86_64-musl","os":"sm-standard-4","target":"x86_64-unknown-linux-musl","cross":false,"platform":"linux","rustflags":"","features":"","glibc":""},
             {"target_id":"linux-aarch64-musl","os":"ubicloud-standard-16-arm","target":"aarch64-unknown-linux-musl","cross":false,"platform":"linux","rustflags":"","features":"","glibc":""},
-            {"target_id":"linux-x86_64-gnu","os":"sm-standard-4","target":"x86_64-unknown-linux-gnu","cross":true,"platform":"linux","rustflags":"","features":"pyroscope","glibc":"2.31"},
+            {"target_id":"linux-x86_64-gnu","os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","cross":true,"platform":"linux","rustflags":"","features":"pyroscope","glibc":"2.31"},
             {"target_id":"linux-aarch64-gnu","os":"ubicloud-standard-16-arm","target":"aarch64-unknown-linux-gnu","cross":true,"platform":"linux","rustflags":"","features":"pyroscope","glibc":"2.31"},
             {"target_id":"macos-aarch64","os":"macos-latest-xlarge","target":"aarch64-apple-darwin","cross":false,"platform":"macos","rustflags":"","features":"pyroscope","glibc":""},
             {"target_id":"windows-x86_64","os":"windows-latest","target":"x86_64-pc-windows-msvc","cross":false,"platform":"windows","rustflags":"","features":"","glibc":""}
@@ -244,6 +246,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Free disk space on GitHub-hosted Linux runner
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
+          df -h /
 
       - name: Setup Rust environment
         uses: ./.github/actions/setup
