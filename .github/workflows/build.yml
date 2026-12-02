@@ -424,9 +424,15 @@ jobs:
           # gnu targets pin an explicit glibc baseline (`<target>.<glibc>` for
           # cargo-zigbuild) so release binaries link no symbols newer than it
           # and run on older distros such as RHEL/Rocky 9 (glibc 2.34); #8062.
+          # On ubuntu-latest (24.04), system liblzma.so links pthread_*@GLIBC_2.34,
+          # so pin 2.34 there (compatible with Rocky 9/10) while keeping the warm cache key.
+          GLIBC_FLOOR="${{ matrix.glibc }}"
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" && "$GLIBC_FLOOR" == "2.31" ]]; then
+            GLIBC_FLOOR="2.34"
+          fi
           TARGET_ARG="$BUILD_TARGET"
-          if [[ -n "${{ matrix.glibc }}" ]]; then
-            TARGET_ARG="${TARGET_ARG}.${{ matrix.glibc }}"
+          if [[ -n "$GLIBC_FLOOR" ]]; then
+            TARGET_ARG="${TARGET_ARG}.${GLIBC_FLOOR}"
           fi
 
           PROFILE_ARGS=()
@@ -457,8 +463,8 @@ jobs:
             echo "release binary reports an unexpected compile target" >&2
             exit 1
           fi
-          if [[ -n "${{ matrix.glibc }}" ]]; then
-            python3 scripts/release/check_glibc.py "${{ matrix.glibc }}" \
+          if [[ -n "$GLIBC_FLOOR" ]]; then
+            python3 scripts/release/check_glibc.py "$GLIBC_FLOOR" \
               "target/${{ matrix.target }}/release/rustfs"
           fi
 
