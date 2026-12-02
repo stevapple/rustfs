@@ -247,13 +247,23 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Free disk space on GitHub-hosted Linux runner
+      - name: Free disk space and add swap on GitHub-hosted Linux runner
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          df -h /
+          df -h / /mnt || true
+          free -h
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
-          df -h /
+          SWAP_DIR="/mnt"
+          if ! df -BG /mnt 2>/dev/null | awk 'NR==2{exit ($4+0 >= 28 ? 0 : 1)}'; then
+            SWAP_DIR=""
+          fi
+          sudo fallocate -l 24G "${SWAP_DIR}/swapfile-ci"
+          sudo chmod 600 "${SWAP_DIR}/swapfile-ci"
+          sudo mkswap "${SWAP_DIR}/swapfile-ci"
+          sudo swapon "${SWAP_DIR}/swapfile-ci"
+          df -h / /mnt || true
+          free -h
 
       - name: Setup Rust environment
         uses: ./.github/actions/setup
@@ -273,7 +283,7 @@ jobs:
           # cache, since default-branch caches are readable from every ref.
           # The one real cost: re-running a failed leg of the same tag no longer
           # finds that tag's own warm cache and falls back to main's.
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' || matrix.os == 'ubuntu-latest' }}
           install-cross-tools: ${{ matrix.cross }}
           install-test-tools: 'false'
 
@@ -424,6 +434,9 @@ jobs:
             # The in-process profiler resolves names from the final executable.
             # Retain function symbols without enabling DWARF source information.
             PROFILE_ARGS=(--config 'profile.release.strip="none"')
+          fi
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+            export CARGO_BUILD_JOBS=2
           fi
           if [[ "${{ matrix.cross }}" == "true" ]]; then
             cargo zigbuild --release --locked --target "$TARGET_ARG" "${FEATURE_ARGS[@]}" "${PROFILE_ARGS[@]}" -p rustfs --bin rustfs
