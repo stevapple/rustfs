@@ -463,6 +463,9 @@ impl ECStore {
                 "delete recovery requires namespace locking".to_string(),
             ));
         }
+        if object.is_none() && !super::delete_recovery_runtime::raw_discovery_enabled() {
+            return Ok(None);
+        }
         let expected = match expected {
             Some(expected) => expected,
             None => self.bucket_incarnation_id_from_disk(bucket).await?,

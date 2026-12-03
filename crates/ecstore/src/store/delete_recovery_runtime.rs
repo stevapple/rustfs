@@ -51,7 +51,7 @@ const PASS_START_BUDGET: Duration = Duration::from_secs(30);
 const ENV_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED: &str = "RUSTFS_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED";
 const DEFAULT_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED: bool = false;
 
-fn raw_discovery_enabled() -> bool {
+pub(crate) fn raw_discovery_enabled() -> bool {
     rustfs_utils::get_env_bool(
         ENV_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED,
         DEFAULT_DELETE_RECOVERY_RAW_DISCOVERY_ENABLED,

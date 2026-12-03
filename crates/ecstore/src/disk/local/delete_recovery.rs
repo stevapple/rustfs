@@ -1477,6 +1477,12 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let path = self.delete_discovery_path(volume, object)?;
+        if object.is_none() && !crate::store::delete_recovery_runtime::raw_discovery_enabled() {
+            return Ok(DeleteRecoveryPage {
+                transactions: Vec::new(),
+                next: None,
+            });
+        }
         let (token, session) = if let Some(cursor) = cursor {
             let session = DISCOVERY_SESSIONS
                 .lock()
