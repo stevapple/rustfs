@@ -3607,6 +3607,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 

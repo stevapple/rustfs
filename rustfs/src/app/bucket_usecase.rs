@@ -1581,7 +1581,6 @@ impl DefaultBucketUsecase {
                 )
                 .await;
             if make_result.is_ok() {
-                crate::storage::invalidate_bucket_validation_cache(&operation_bucket);
                 if let Err(err) = site_replication_make_bucket_hook(&operation_bucket, lock_enabled).await {
                     warn!(bucket = %operation_bucket, error = ?err, "site replication make bucket hook failed");
                 }
@@ -1678,7 +1677,6 @@ impl DefaultBucketUsecase {
                 .await;
             match delete_result {
                 Ok(()) => {
-                    crate::storage::invalidate_bucket_validation_cache(&operation_bucket);
                     if let Some(intent) = intent
                         && let Err(err) = commit_site_replication_delete_bucket(&intent).await
                     {
