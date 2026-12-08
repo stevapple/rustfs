@@ -1236,6 +1236,42 @@ pub(super) fn sync_preparation_parents(object: &Path, through: &Path) -> std::io
     Ok(())
 }
 
+#[cfg(unix)]
+pub(super) fn rename_into_dir_fd(
+    src_path: &Path,
+    dst_dir_fd: Option<&std::fs::File>,
+    dst_name: &str,
+    fallback_dst: &Path,
+) -> std::io::Result<()> {
+    if let Some(d_fd) = dst_dir_fd {
+        return rustix::fs::renameat(rustix::fs::CWD, src_path, d_fd, dst_name).map_err(std::io::Error::from);
+    }
+    std::fs::rename(src_path, fallback_dst)
+}
+
+#[cfg(not(unix))]
+pub(super) fn rename_into_dir_fd(
+    src_path: &Path,
+    _dst_dir_fd: Option<&std::fs::File>,
+    _dst_name: &str,
+    fallback_dst: &Path,
+) -> std::io::Result<()> {
+    std::fs::rename(src_path, fallback_dst)
+}
+
+#[cfg(unix)]
+pub(super) fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+    if let Some(d_fd) = dir_fd {
+        return rustix::fs::unlinkat(d_fd, child_name, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from);
+    }
+    std::fs::remove_file(fallback_path)
+}
+
+#[cfg(not(unix))]
+pub(super) fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(fallback_path)
+}
+
 impl LocalDisk {
     // Native MPU source closure has its own conditional protocol. Generic
     // object recovery must never restore its head or acquire SourceRW under
@@ -1913,7 +1949,7 @@ impl LocalDisk {
         let journal = &receipt.journal;
         let through = if journal.original_digest.is_none() { bucket } else { root };
         write_delete_rollback_files(
-            self.io_root(),
+            &self.publication_root,
             &journal.volume,
             root,
             journal.transaction,
@@ -2301,7 +2337,7 @@ impl LocalDisk {
                 };
                 let through = if journal.original_digest.is_none() { &bucket } else { &root };
                 if let Some(inspected) = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2331,7 +2367,7 @@ impl LocalDisk {
                 ] {
                     let path = rollback.join(name);
                     let lease = os::acquire_namespace_mutation_lease_with_owner(&path, owner.clone()).await;
-                    file_leases.push((path, lease));
+                    file_leases.push((name, path, lease));
                 }
                 let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
                 let receipt_lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, owner.clone()).await;
@@ -2351,22 +2387,34 @@ impl LocalDisk {
                 let publication_root = self.publication_root.clone();
                 let scope = recovery_operation_scope();
                 return os::run_blocking_namespace_operation_with_sync(receipt_lease, sync, move || {
-                    let _publication_root = publication_root;
-                    for (path, _) in &file_leases {
+                    #[cfg(target_os = "linux")]
+                    let rollback_fd = Some(publication_root.open_directory(&rollback_buf)?);
+                    #[cfg(not(target_os = "linux"))]
+                    let (_publication_root, rollback_fd) = (publication_root, None);
+                    for (name, path, _) in &file_leases {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
-                        match std::fs::remove_file(path) {
+                        match unlink_child_file(rollback_fd.as_ref(), name, path) {
                             Ok(()) => {}
                             Err(err) if err.kind() == ErrorKind::NotFound => {}
                             Err(err) => return Err(err),
                         }
                     }
                     if sync {
-                        os::fsync_dir_std(&rollback_buf)?;
+                        os::fsync_directory_handle_std(&rollback_buf, rollback_fd.as_ref())?;
                     }
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
-                    std::fs::remove_file(&receipt_path)?;
+                    // The receipt remains authoritative until proof removal is
+                    // durable and the pinned directory still owns this path.
+                    #[cfg(target_os = "linux")]
+                    if let Some(fd) = &rollback_fd
+                        && !os::same_inode(fd, &publication_root.open_directory(&rollback_buf)?)?
+                    {
+                        return Err(DiskError::OutdatedXLMeta.into());
+                    }
+                    unlink_child_file(rollback_fd.as_ref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path)?;
+                    drop(rollback_fd);
                     for (dir_path, _) in &prune_dirs {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);

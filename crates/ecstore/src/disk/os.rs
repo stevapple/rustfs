@@ -3929,7 +3929,7 @@ fn open_anchored_metadata(path: &Path, publication_root: &PublicationRoot) -> io
 }
 
 #[cfg(unix)]
-fn same_inode(first: &std::fs::File, second: &std::fs::File) -> io::Result<bool> {
+pub(in crate::disk) fn same_inode(first: &std::fs::File, second: &std::fs::File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let first = first.metadata()?;
     let second = second.metadata()?;
@@ -5529,7 +5529,7 @@ impl PublicationRoot {
     }
 
     #[cfg(target_os = "linux")]
-    fn open_directory(&self, path: &Path) -> io::Result<std::fs::File> {
+    pub(in crate::disk) fn open_directory(&self, path: &Path) -> io::Result<std::fs::File> {
         self.open_relative(
             path,
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
