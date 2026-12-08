@@ -3571,7 +3571,7 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
     tail_drain: tokio::task::JoinHandle<Option<RenameTailOutcome>>,
     guard_release: oneshot::Receiver<bool>,
     guards: Guards,
-    request: rustfs_heal_contracts::heal_channel::HealChannelRequest,
+    location: (String, String),
     finalize: Finalize,
     cleanup: Cleanup,
     submit: Submit,
@@ -3579,11 +3579,11 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
     Guards: Send + 'static,
     Finalize: FnOnce() -> FinalizeFuture + Send,
     FinalizeFuture: Future<Output = ()> + Send,
-    Cleanup: FnOnce(Guards, Vec<RenameTailCleanup>, bool, bool) -> CleanupFuture + Send,
+    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, bool, bool) -> CleanupFuture + Send,
     CleanupFuture: Future<Output = ()> + Send,
     Cleanup: 'static,
     CleanupFuture: 'static,
-    Submit: FnOnce(rustfs_heal_contracts::heal_channel::HealChannelRequest) -> SubmitFuture + Send,
+    Submit: FnOnce((String, String)) -> SubmitFuture + Send,
     SubmitFuture: Future<Output = ()> + Send,
 {
     let tail_async_started = rustfs_io_metrics::put_stage_timer();
@@ -3602,8 +3602,8 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
                     state = "missing_convergence",
-                    bucket = %request.bucket,
-                    object = request.object_prefix.as_deref().unwrap_or_default(),
+                    bucket = %location.0,
+                    object = %location.1,
                     "committed rename tail drain completed without convergence"
                 );
                 (true, Vec::new(), false, false, false)
@@ -3614,8 +3614,8 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
                     state = "failed",
-                    bucket = %request.bucket,
-                    object = request.object_prefix.as_deref().unwrap_or_default(),
+                    bucket = %location.0,
+                    object = %location.1,
                     error = %err,
                     "rename tail drain failed"
                 );
@@ -3648,6 +3648,9 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_FINALIZE,
         finalize_started,
     );
+    // Preserve commit order for an unversioned key. The finish step can
+    // wait for admission after the tail releases the rename guards.
+    let heal_receipt = needs_heal.then(|| submit(location.clone()));
     if tail_complete {
         let cleanup_submit_started = rustfs_io_metrics::put_stage_timer();
         if rename_tail_cleanup_counterfactual_skip_enabled() {
@@ -3667,6 +3670,7 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
                 targets,
                 future: Box::pin(cleanup(
                     guards,
+                    location,
                     tail_cleanup,
                     old_current_source_all_successful_checked,
                     all_online_local_succeeded,
@@ -3697,6 +3701,7 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
             let cleanup_started = rustfs_io_metrics::put_stage_timer();
             cleanup(
                 guards,
+                location,
                 tail_cleanup,
                 old_current_source_all_successful_checked,
                 all_online_local_succeeded,
@@ -3713,9 +3718,9 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
         // that in-flight task with eager cleanup.
         drop(guards);
     }
-    if needs_heal {
+    if let Some(receipt) = heal_receipt {
         let heal_submit_started = rustfs_io_metrics::put_stage_timer();
-        submit(request).await;
+        receipt.await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_HEAL_SUBMIT,
             heal_submit_started,
@@ -5209,20 +5214,10 @@ impl SetDisks {
     #[inline(always)]
     fn rename_fanout_task_guard(_object: &str) {}
 
-    /// Report a post-commit old-data-dir cleanup receipt: emit metrics, warn on
-    /// residue/below-quorum, and — on residue — enqueue an object heal.
-    ///
-    /// Open-question defaults adopted from backlog#898 §7 (flagged for
-    /// maintainer confirmation):
-    /// - the heal is enqueued **inline** (awaited), matching the existing
-    ///   `multipart.rs` fire-and-forget precedent; it runs only on the rare
-    ///   residue path, after the object write lock is released, and is
-    ///   deduplicated/back-pressured by heal admission — so the ACK tail impact
-    ///   is negligible. (Alternative: `tokio::spawn`.)
-    /// - the heal is enqueued strictly on `has_residue()`, not on
-    ///   `below_quorum` alone (a pure parity lens that can flag offline/`None`
-    ///   slots which leak nothing).
-    pub(in crate::set_disk) async fn report_old_data_dir_cleanup(
+    /// Report the cleanup receipt and enqueue a best-effort heal on residue.
+    /// Below-quorum cleanup without residue only contributes to the metrics
+    /// and warnings. Cleanup continues immediately after the bounded enqueue.
+    pub(in crate::set_disk) fn report_old_data_dir_cleanup(
         &self,
         bucket: &str,
         object: &str,
@@ -5263,12 +5258,9 @@ impl SetDisks {
         }
 
         if actions.enqueue_heal {
-            // Disk-health signal (replacing MinIO's 503) + convergence hook: the
-            // leaked local data dir is physically reclaimed by heal_object ->
-            // reclaim_orphan_data_dirs. Reuses the existing heal channel, which
-            // deduplicates and back-pressures via admission; failures only drop
-            // the return value (same shape as multipart's existing heal enqueue).
-            let _ = rustfs_heal_contracts::heal_channel::send_heal_request(
+            // Heal can reclaim local residue through reclaim_orphan_data_dirs.
+            // The cleanup receipt remains available if admission is unavailable.
+            let _ = rustfs_heal_contracts::heal_channel::enqueue_best_effort_heal_request(
                 rustfs_heal_contracts::heal_channel::create_heal_request_with_options(
                     bucket.to_string(),
                     Some(object.to_string()),
@@ -5277,8 +5269,7 @@ impl SetDisks {
                     Some(self.pool_index),
                     Some(self.set_index),
                 ),
-            )
-            .await;
+            );
         }
     }
 
@@ -11040,11 +11031,11 @@ mod tests {
             tail_drain,
             released,
             (),
-            rustfs_heal_contracts::heal_channel::HealChannelRequest::default(),
+            ("bucket".to_owned(), "object".to_owned()),
             move || async move {
                 *finalize_captured.lock().expect("finalize recorder should not poison") = true;
             },
-            move |(), _, _, _| async move {
+            move |(), _, _, _, _| async move {
                 *cleanup_captured.lock().expect("cleanup recorder should not poison") = true;
             },
             |request| async move {
