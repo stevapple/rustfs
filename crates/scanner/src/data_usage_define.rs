@@ -1058,6 +1058,8 @@ pub struct DataUsageCacheInfo {
     pub replication: Option<Arc<ReplicationConfig>>,
     #[serde(default)]
     pub failed_objects: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub orphan_erasure_objects: HashMap<String, u64>,
     #[serde(default)]
     pub scan_resume_after: Option<String>,
     #[serde(default)]
@@ -1187,7 +1189,8 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(!self.scan_bucket_incarnations.is_empty())
             + usize::from(self.scan_bucket_service.is_some())
             + usize::from(!self.scan_bucket_observations.is_empty())
-            + usize::from(!self.scan_bucket_value_origins.is_empty());
+            + usize::from(!self.scan_bucket_value_origins.is_empty())
+            + usize::from(!self.orphan_erasure_objects.is_empty());
         let mut state = serializer.serialize_map(Some(field_count))?;
         state.serialize_entry("name", &self.name)?;
         state.serialize_entry("next_cycle", &self.next_cycle)?;
@@ -1279,6 +1282,9 @@ impl Serialize for DataUsageCacheInfo {
         }
         if !self.scan_bucket_value_origins.is_empty() {
             state.serialize_entry("scan_bucket_value_origins", &self.scan_bucket_value_origins)?;
+        }
+        if !self.orphan_erasure_objects.is_empty() {
+            state.serialize_entry("orphan_erasure_objects", &self.orphan_erasure_objects)?;
         }
         state.end()
     }

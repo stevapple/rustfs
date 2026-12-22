@@ -41,6 +41,7 @@ fn scan_options(scan_mode: HealScanMode) -> ScannerDiskScanOptions {
         prefix_scan_scope: None,
         checkpoint_tx: None,
         local_stop: None,
+        set_drive_count: None,
     }
 }
 
@@ -1510,6 +1511,7 @@ where
                     prefix_scan_scope: None,
                     checkpoint_tx: None,
                     local_stop: None,
+                    set_drive_count: None,
                 },
             )
             .await
@@ -1594,6 +1596,7 @@ where
                 prefix_scan_scope: None,
                 checkpoint_tx: None,
                 local_stop: None,
+                set_drive_count: None,
             },
         )
         .await;

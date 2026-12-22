@@ -1893,6 +1893,7 @@ impl ScannerIOCache for SetDisks {
                             prefix_scan_scope,
                             checkpoint_tx: Some(checkpoint_tx),
                             local_stop: Some(local_stop.clone()),
+                            set_drive_count: Some(store_clone_clone.set_drive_count),
                         },
                     ));
                     tokio::pin!(scan);
