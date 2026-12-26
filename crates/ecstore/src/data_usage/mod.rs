@@ -1804,7 +1804,7 @@ fn select_admin_data_usage_snapshot(
     }
 }
 
-fn has_observations_from_same_bootstrap(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
+pub(super) fn has_observations_from_same_bootstrap(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
     let Some(previous) = observed.usage_snapshot_authoritative_baseline else {
         return false;
     };

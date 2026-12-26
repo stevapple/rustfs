@@ -146,6 +146,75 @@ async fn strict_snapshot_observations_require_visible_current_all_source_travers
     assert_eq!(recreated.unmeasured_buckets, allowed);
 }
 
+#[tokio::test]
+#[serial]
+async fn strict_snapshot_retains_bootstrap_observation_across_leader_epoch_fence() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_temp_dir, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+
+    let hot = "hot-fenced";
+    store.make_bucket(hot, &MakeBucketOptions::default()).await.unwrap();
+    let incarnation = store.bucket_incarnation_id_from_disk(hot).await.unwrap().to_string();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_100);
+    let old_bootstrap = DataUsageInfo::bootstrap_marker(start, Some(2));
+    let new_bootstrap = DataUsageInfo::bootstrap_marker(start, Some(3));
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&new_bootstrap).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut observed = companion_snapshot(hot, uuid::Uuid::parse_str(&incarnation).unwrap());
+    observed.usage_snapshot_complete = false;
+    observed.usage_snapshot_partial = true;
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_authoritative_baseline = Some(old_bootstrap.snapshot_identity());
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let view = load_admin_usage_snapshot(store.clone(), &[hot.to_string()])
+        .await
+        .expect("strict snapshot view across bootstrap epoch fence");
+    assert_eq!(
+        view.observed_buckets.get(hot).map(|o| (o.objects, o.size)),
+        Some((25, 250)),
+        "?view=snapshot must preserve same-bootstrap observation across leader epoch fence"
+    );
+    assert!(view.usage.buckets_usage.is_empty());
+
+    // A different rebuild generation must fence the pre-restart observation.
+    let mut rebuilt = new_bootstrap.clone();
+    rebuilt.usage_snapshot_rebuild_generation = Some(uuid::Uuid::from_u128(0xAA).to_string());
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), serde_json::to_vec(&rebuilt).unwrap())
+        .await
+        .unwrap();
+    let fenced_view = load_admin_usage_snapshot(store.clone(), &[hot.to_string()])
+        .await
+        .expect("strict snapshot view after rebuild generation change");
+    assert!(
+        fenced_view.observed_buckets.is_empty(),
+        "rebuild generation change must fence bootstrap observation on ?view=snapshot"
+    );
+
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+}
+
 #[test]
 fn bootstrap_leader_change_retains_only_incarnation_checked_admin_observations() {
     let bucket = "cold-bucket";
