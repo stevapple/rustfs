@@ -190,11 +190,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_MANIFEST: ${{ inputs.candidate_manifest }}
+          PINNED_CONSOLE_TAG: ${{ startsWith(github.ref, 'refs/tags/1.1.0-hotfix.') && 'v0.1.51' || '' }}
+          PINNED_CONSOLE_SHA256: ${{ startsWith(github.ref, 'refs/tags/1.1.0-hotfix.') && '5f7e390444e9f8741ae70f53d42a1f0d342f5e4232258ef554e74504e2039311' || '' }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ -z "$CANDIDATE_MANIFEST" ]]; then
-            gh api repos/rustfs/console/releases/latest > console-release.json
+            if [[ -n "$PINNED_CONSOLE_TAG" ]]; then
+              gh api "repos/rustfs/console/releases/tags/${PINNED_CONSOLE_TAG}" > console-release.json
+            else
+              gh api repos/rustfs/console/releases/latest > console-release.json
+            fi
             rustup update stable --no-self-update
           fi
           python3 - <<'PYINPUT'
@@ -207,6 +213,9 @@ jobs:
               console, toolchain = frozen['console'], frozen['toolchain']
           else:
               console = candidate.console_asset(candidate.read_json('console-release.json'))
+              expected_sha = os.environ.get('PINNED_CONSOLE_SHA256', '')
+              if expected_sha and console['sha256'] != expected_sha:
+                  raise SystemExit(f"console sha256 mismatch: {console['sha256']} != {expected_sha}")
               toolchain = subprocess.check_output(['rustc', '+stable', '--version'], text=True).split()[1]
           candidate.emit_output('console', json.dumps(console, separators=(',', ':')))
           candidate.emit_output('toolchain', toolchain)
@@ -1206,6 +1215,7 @@ jobs:
             echo "- #10955: retry MRF startup checkpoint replay and handle legacy journal transient read errors."
             echo "- #10950 / gateway#2005: preserve UTF-8 download names on presigned requests."
             echo "- gateway#2017: stream large unsigned aws-chunked uploads under the RustFS profile (Gateway fork: stevapple/rustfs-gateway@0.77.1-hotfix.1 / 22800792)."
+            echo "- Console pinned to rustfs-console-v0.1.51.zip (matching upstream RustFS 1.1.0, sha256:5f7e390444e9f8741ae70f53d42a1f0d342f5e4232258ef554e74504e2039311)."
             echo ""
             echo "Built from CI run ${RUN_ID} (glibc >= 2.34, Linux x86_64 + aarch64 GNU, profile=production):"
             echo '```'
