@@ -1248,6 +1248,8 @@ mod ctx;
 mod metadata;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
+#[cfg(test)]
+pub(crate) use ops::delete_recovery::discover_scoped;
 pub use ops::delete_recovery::scoped::{
     HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction,
 };

@@ -2381,11 +2381,12 @@ impl LocalDiskWrapper {
     async fn discover_raw_delete_transactions_page(
         &self,
         volume: &str,
+        prefix: &str,
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<super::DeleteRecoveryPage> {
         self.check_scanner_handle()?;
-        let reservation = self.disk.reserve_public_delete_discovery(volume, cursor, limit)?;
+        let reservation = self.disk.reserve_public_delete_discovery(volume, prefix, cursor, limit)?;
         let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
         let _cancel_on_drop = cancel.clone().drop_guard();
         let retired = self.retirement_token();
@@ -3791,6 +3792,16 @@ impl DiskAPI for LocalDiskWrapper {
         .await
     }
 
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<crate::disk::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<crate::disk::DeleteRecoveryPage> {
+        self.discover_raw_delete_transactions_page(volume, prefix, cursor, limit)
+            .await
+    }
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -3799,7 +3810,7 @@ impl DiskAPI for LocalDiskWrapper {
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
         if object.is_none() {
-            return self.discover_raw_delete_transactions_page(volume, cursor, limit).await;
+            return self.discover_raw_delete_transactions_page(volume, "", cursor, limit).await;
         }
         self.track_disk_health_with_op(
             "discover_delete_transactions",

@@ -45,12 +45,44 @@ fn open_discovery_entries(path: &Path) -> std::io::Result<DiscoveryEntries> {
     std::fs::read_dir(path)
 }
 
+#[derive(Default)]
+enum DiscoveryScope {
+    #[default]
+    Bucket,
+    Exact(Box<str>),
+    Prefix(Box<str>),
+}
+
+impl DiscoveryScope {
+    fn for_prefix(prefix: &str) -> Self {
+        if prefix.is_empty() {
+            Self::Bucket
+        } else {
+            Self::Prefix(prefix.into())
+        }
+    }
+
+    fn object(&self) -> Option<&str> {
+        match self {
+            Self::Exact(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn prefix(&self) -> &str {
+        match self {
+            Self::Prefix(prefix) => prefix,
+            _ => "",
+        }
+    }
+}
+
 pub(crate) struct DiscoverySession {
     disk_root: PathBuf,
     #[cfg(target_os = "linux")]
     mount_identity: Option<ReplacementMountIdentity>,
     volume: String,
-    object: Option<String>,
+    scope: DiscoveryScope,
     root: PathBuf,
     _mount: std::fs::File,
     frames: Vec<(String, DiscoveryEntries)>,
@@ -92,6 +124,22 @@ fn may_be_delete_evidence(name: &str) -> bool {
         .any(|prefix| delete_transaction_marker_id(name, prefix).is_some())
 }
 
+/// A child can contain a matching key if it is an ancestor of the prefix
+/// or its path already matches the prefix.
+fn discovery_child_matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
+    if parent.starts_with(prefix) {
+        return true;
+    }
+    let remaining = if parent.is_empty() {
+        Some(prefix)
+    } else {
+        prefix.strip_prefix(parent).and_then(|suffix| suffix.strip_prefix('/'))
+    };
+    remaining.is_some_and(|remaining| {
+        name.starts_with(remaining) || remaining.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))
+    })
+}
+
 impl DiscoverySession {
     /// Consume one bounded step, returning ownership only when traversal remains.
     fn advance(self, limit: u32) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>)> {
@@ -126,7 +174,7 @@ impl DiscoverySession {
             let entries = {
                 use rustix::fs::{Mode, OFlags};
                 let mut relative = PathBuf::from(&self.volume);
-                if let Some(object) = &self.object {
+                if let Some(object) = self.scope.object() {
                     relative.push(object);
                 }
                 os::open_linux_relative(&self._mount, &relative, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
@@ -147,6 +195,13 @@ impl DiscoverySession {
         let mut seen_candidates = HashSet::new();
         let mut visited = 0u32;
         let mut skipped_by_name = 0u32;
+        let prefix = self.scope.prefix();
+        // A prefix ending in slash also selects the directory object stored
+        // beside that directory. Keep its exact encoded subtree for evidence.
+        let marker_prefix = prefix
+            .strip_suffix('/')
+            .filter(|base| !base.is_empty() && !base.ends_with('/'))
+            .map(|base| format!("{base}{}/", rustfs_utils::path::GLOBAL_DIR_SUFFIX));
         while !self.frames.is_empty() && transactions.len() < limit && visited < max_entries && !should_stop() {
             // A valid 1024-byte key can exceed 256 one-byte components.
             let can_descend = self.frames.len() < 1024;
@@ -182,7 +237,7 @@ impl DiscoverySession {
             // name without a stat and charged at one entry per readdir batch, so
             // the work stays bounded while deleting a missing key that names a
             // folder prefix with many children, UUID-named or not, can complete.
-            if self.object.is_some()
+            if self.scope.object().is_some()
                 && if parent.is_empty() {
                     !canonical_uuid(name).is_some_and(|id| !id.is_nil())
                 } else {
@@ -196,6 +251,17 @@ impl DiscoverySession {
                 continue;
             }
             visited += 1;
+            // A logical key binds to its physical directory (allowing a trailing
+            // slash). Keep only ancestors and descendants of matching paths.
+            // Windows normalizes backslashes, so retain the full walk there.
+            if !cfg!(windows)
+                && !discovery_child_matches_prefix(parent, name, prefix)
+                && !marker_prefix
+                    .as_deref()
+                    .is_some_and(|marker| discovery_child_matches_prefix(parent, name, marker))
+            {
+                continue;
+            }
             #[cfg(target_os = "linux")]
             let is_dir = {
                 use rustix::fs::{AtFlags, FileType, statat};
@@ -227,7 +293,7 @@ impl DiscoverySession {
             };
             #[cfg(not(target_os = "linux"))]
             let is_dir = {
-                if self.object.is_none() && !may_be_delete_evidence(name) {
+                if self.scope.object().is_none() && !may_be_delete_evidence(name) {
                     let kind = match entry.file_type() {
                         Ok(kind) => kind,
                         Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -258,7 +324,7 @@ impl DiscoverySession {
             };
 
             if is_dir {
-                if self.object.is_some() && (!parent.is_empty() || !canonical_uuid(name).is_some_and(|id| !id.is_nil())) {
+                if self.scope.object().is_some() && (!parent.is_empty() || !canonical_uuid(name).is_some_and(|id| !id.is_nil())) {
                     continue;
                 }
                 if !can_descend {
@@ -313,7 +379,7 @@ impl DiscoverySession {
                     Err(err) => return Err(err),
                 }
             }
-            let bound = match self.object.as_deref() {
+            let bound = match self.scope.object() {
                 Some(object) if !parent.is_empty() && !parent.contains('/') => Some((object, parent.as_str())),
                 Some(_) => None,
                 None => parent.rsplit_once('/'),
@@ -334,7 +400,7 @@ impl DiscoverySession {
                     if !seen_candidates.insert((object.to_owned(), transaction)) {
                         continue;
                     }
-                    let physical = match self.object.as_ref() {
+                    let physical = match self.scope.object() {
                         Some(_) => self.root.clone(),
                         None => self.root.join(object),
                     };
@@ -344,7 +410,7 @@ impl DiscoverySession {
                         continue;
                     }
                     let proof_root = physical.join(transaction.to_string());
-                    if self.object.is_some() {
+                    if self.scope.object().is_some() {
                         regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
                         regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
                         transactions.insert((object.to_owned(), transaction));
@@ -368,13 +434,15 @@ impl DiscoverySession {
                                 && journal.volume == self.volume
                                 && journal.transaction == transaction
                                 && safe_path(&journal.object, false)
-                                && match self.object.as_ref() {
-                                    Some(scope) => scope == &journal.object,
+                                && match self.scope.object() {
+                                    Some(scope) => scope == journal.object.as_str(),
                                     None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
                                 }
                         })
                         .map_or_else(|| object.to_owned(), |journal| journal.object);
-                    transactions.insert((logical, transaction));
+                    if crate::disk::delete_recovery_key_matches_prefix(&logical, prefix) {
+                        transactions.insert((logical, transaction));
+                    }
                 }
             }
         }
@@ -465,6 +533,7 @@ static DISCOVERY_SESSIONS: std::sync::LazyLock<ParkingLotMutex<DiscoverySessions
 // A continued scan reserves its cursor slot until the caller takes the page.
 // If the waiter times out, its next call can replay the undelivered evidence.
 pub(in crate::disk) struct PublicDeleteDiscoveryPage {
+    scope: DiscoveryScope,
     token: Uuid,
     resumed: bool,
     session: Option<DiscoverySession>,
@@ -2278,6 +2347,7 @@ impl LocalDisk {
     pub(in crate::disk) fn reserve_public_delete_discovery(
         &self,
         volume: &str,
+        prefix: &str,
         cursor: Option<DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<PublicDeleteDiscoveryPage> {
@@ -2285,8 +2355,9 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let resumed = cursor.is_some();
-        let (token, session) = self.take_delete_discovery_cursor(volume, None, cursor, limit, true)?;
+        let (token, session) = self.take_delete_discovery_cursor(volume, None, prefix, cursor, limit, true)?;
         Ok(PublicDeleteDiscoveryPage {
+            scope: DiscoveryScope::for_prefix(prefix),
             token,
             resumed,
             session,
@@ -2317,7 +2388,11 @@ impl LocalDisk {
         }
         let mut session = match reply.session.take() {
             Some(session) => session,
-            None => self.new_delete_discovery_session(volume, None, &path)?,
+            None => {
+                let mut session = self.new_delete_discovery_session(volume, None, &path)?;
+                session.scope = std::mem::take(&mut reply.scope);
+                session
+            }
         };
         let (transactions, session, complete) = match session.unread_page.take() {
             Some((mut transactions, complete)) => {
@@ -2383,7 +2458,7 @@ impl LocalDisk {
             #[cfg(target_os = "linux")]
             mount_identity: self.mount_lease_identity,
             volume: volume.to_owned(),
-            object: object.map(str::to_owned),
+            scope: object.map_or(DiscoveryScope::Bucket, |object| DiscoveryScope::Exact(object.into())),
             root,
             _mount: mount,
             frames: Vec::new(),
@@ -2485,14 +2560,21 @@ impl LocalDisk {
         &self,
         volume: &str,
         object: Option<&str>,
+        prefix: &str,
         cursor: Option<DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<DeleteRecoveryPage> {
         let path = self.delete_discovery_path(volume, object)?;
-        let (token, session) = self.take_delete_discovery_cursor(volume, object, cursor, limit, false)?;
+        let (token, session) = self.take_delete_discovery_cursor(volume, object, prefix, cursor, limit, false)?;
         let session = match session {
             Some(session) => session,
-            None => self.new_delete_discovery_session(volume, object, &path)?,
+            None => {
+                let mut session = self.new_delete_discovery_session(volume, object, &path)?;
+                if object.is_none() {
+                    session.scope = DiscoveryScope::for_prefix(prefix);
+                }
+                session
+            }
         };
         let (transactions, session) = self.advance_delete_discovery(&path, session, limit).await?;
         Self::finish_delete_discovery_page(token, transactions, session)
@@ -2502,6 +2584,7 @@ impl LocalDisk {
         &self,
         volume: &str,
         object: Option<&str>,
+        prefix: &str,
         cursor: Option<DeleteRecoveryCursor>,
         limit: u32,
         reserve: bool,
@@ -2517,7 +2600,8 @@ impl LocalDisk {
         let session = slot.as_ref().ok_or(DiskError::DiskOngoingReq)?;
         if session.disk_root != self.io_root()
             || session.volume != volume
-            || session.object.as_deref() != object
+            || session.scope.object() != object
+            || session.scope.prefix() != prefix
             || session.touched.elapsed() > DISCOVERY_SESSION_TTL
         {
             return Err(DiskError::InvalidPath);
@@ -5786,7 +5870,7 @@ mod tests {
         entered_rx.await.expect("foreground metadata worker entered");
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            disk.delete_recovery_discover("recovery", None, None, 128),
+            disk.delete_recovery_discover("recovery", None, "", None, 128),
         )
         .await;
         release_tx.send(()).expect("release foreground metadata worker");
@@ -5814,7 +5898,7 @@ mod tests {
         fs::write(root.join(STORAGE_FORMAT_FILE), test_meta(healing)).await.unwrap();
         assert!(live_write_backup(&root, transaction).unwrap());
         let page = disk
-            .delete_recovery_discover("recovery", Some("object"), None, 128)
+            .delete_recovery_discover("recovery", Some("object"), "", None, 128)
             .await
             .unwrap();
         assert!(page.transactions.is_empty());
@@ -9460,6 +9544,69 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn delete_recovery_prefix_discovery_prunes_unrelated_subtrees() {
+        let (temp, disk, _, _) = fixture().await;
+        let bucket = temp.path().join("recovery");
+        // Include a partial final component, a nested key, and a sibling
+        // that shares the first directory but lies outside the requested scope.
+        for object in [
+            "target/key",
+            "target/key-more",
+            "target/key/child",
+            "target/other",
+            "unrelated/key",
+        ] {
+            let proof = bucket.join(object).join(Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&proof).expect("transaction directory");
+            std::fs::write(proof.join(STORAGE_FORMAT_FILE_BACKUP), b"legacy backup").expect("discoverable backup");
+        }
+        let path = disk.delete_discovery_path("recovery", None).expect("bucket path");
+        let scan = |prefix: &str| {
+            let mut session = disk
+                .new_delete_discovery_session("recovery", None, &path)
+                .expect("discovery session");
+            session.scope = DiscoveryScope::for_prefix(prefix);
+            let start = Instant::now();
+            let mut visited = 0;
+            let mut keys = BTreeSet::new();
+            loop {
+                let (ids, next, complete, count) = session.advance_step(1, DISCOVERY_STEP_ENTRIES, &|| false).expect("scan page");
+                visited += count;
+                keys.extend(ids.into_iter().map(|id| id.object));
+                if complete {
+                    break;
+                }
+                session = next;
+            }
+            (keys, visited, start.elapsed())
+        };
+        let (expected, small_scope, small_time) = scan("target/key");
+        assert_eq!(
+            expected,
+            BTreeSet::from(["target/key".into(), "target/key-more".into(), "target/key/child".into()])
+        );
+        let (_, small_bucket, _) = scan("");
+        for index in 0..4096 {
+            let object = bucket.join("unrelated").join(format!("branch-{index}/nested/object"));
+            std::fs::create_dir_all(&object).expect("unrelated object");
+            std::fs::write(object.join("xl.meta"), b"inert").expect("ordinary metadata");
+        }
+        let (all, large_bucket, baseline_time) = scan("");
+        assert!(large_bucket > small_bucket + 4096);
+        let (matching, large_scope, candidate_time) = scan("target/key");
+        assert_eq!(matching, expected);
+        assert_eq!(large_scope, small_scope, "unrelated subtree growth must not add discovery work");
+        assert_eq!(matching, all.into_iter().filter(|key| key.starts_with("target/key")).collect());
+        let (missing, missing_entries, missing_time) = scan("absent/");
+        assert!(missing.is_empty());
+        assert!(missing_entries < large_scope);
+        eprintln!(
+            "prefix discovery: small={small_scope} entries {small_time:?}; full={large_bucket} entries {baseline_time:?}; scoped={large_scope} entries {candidate_time:?}; empty={missing_entries} entries {missing_time:?}"
+        );
+    }
+
     #[tokio::test]
     async fn delete_recovery_raw_discovery_paginates_and_binds_exact_key_scope() {
         let (temp, disk, _info, _original) = fixture().await;
@@ -9560,7 +9707,7 @@ mod tests {
             std::fs::write(proof.join(STORAGE_FORMAT_FILE_BACKUP), b"legacy backup").expect("discoverable backup");
         }
         let first = disk
-            .reserve_public_delete_discovery("recovery", None, 1)
+            .reserve_public_delete_discovery("recovery", "key-", None, 1)
             .expect("reserve new scan");
         let initial = disk
             .advance_public_delete_discovery("recovery", first, 1, &cancel, &cancel)
@@ -9568,13 +9715,21 @@ mod tests {
             .finish()
             .expect("publish initial cursor");
         let cursor = initial.next.expect("there are more keys");
+        assert!(matches!(
+            disk.reserve_public_delete_discovery("recovery", "other", Some(cursor.clone()), 2),
+            Err(DiskError::InvalidPath)
+        ));
+        assert!(matches!(
+            disk.reserve_public_delete_discovery("recovery", "", Some(cursor.clone()), 2),
+            Err(DiskError::InvalidPath)
+        ));
         let (_other_root, other_disk, _, _) = fixture().await;
         assert!(matches!(
-            other_disk.reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2),
+            other_disk.reserve_public_delete_discovery("recovery", "key-", Some(cursor.clone()), 2),
             Err(DiskError::InvalidPath)
         ));
         let reserved = disk
-            .reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2)
+            .reserve_public_delete_discovery("recovery", "key-", Some(cursor.clone()), 2)
             .expect("reserve cursor");
         let abandoned = disk
             .advance_public_delete_discovery("recovery", reserved, 2, &cancel, &cancel)
@@ -9582,13 +9737,13 @@ mod tests {
         let expected = abandoned.page.as_ref().expect("page was produced").0.clone();
         assert_eq!(expected.len(), 2);
         assert!(matches!(
-            disk.reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2),
+            disk.reserve_public_delete_discovery("recovery", "key-", Some(cursor.clone()), 2),
             Err(DiskError::DiskOngoingReq)
         ));
         drop(abandoned);
 
         let reserved = disk
-            .reserve_public_delete_discovery("recovery", Some(cursor), 1)
+            .reserve_public_delete_discovery("recovery", "key-", Some(cursor), 1)
             .expect("reserve retry");
         let replay = disk
             .advance_public_delete_discovery("recovery", reserved, 1, &cancel, &cancel)
@@ -9597,7 +9752,7 @@ mod tests {
             .expect("publish replay");
         assert_eq!(replay.transactions, expected[..1]);
         let reserved = disk
-            .reserve_public_delete_discovery("recovery", replay.next, 1)
+            .reserve_public_delete_discovery("recovery", "key-", replay.next, 1)
             .expect("reserve remainder");
         let remainder = disk
             .advance_public_delete_discovery("recovery", reserved, 1, &cancel, &cancel)
@@ -9606,7 +9761,7 @@ mod tests {
             .expect("publish the remainder");
         assert_eq!(remainder.transactions, expected[1..]);
         let reserved = disk
-            .reserve_public_delete_discovery("recovery", remainder.next, 256)
+            .reserve_public_delete_discovery("recovery", "key-", remainder.next, 256)
             .expect("reserve final page");
         let last = disk
             .advance_public_delete_discovery("recovery", reserved, 256, &cancel, &cancel)
@@ -11376,6 +11531,16 @@ mod tests {
                 .iter()
                 .any(|id| id.object == "directory/" && id.transaction == tx_dir),
             "DiscoverySession must parse logical key 'directory/' from bare-journal receipt"
+        );
+        let scoped = disk
+            .discover_delete_prefix_transactions("recovery", "directory/", None, 16)
+            .await
+            .expect("prefix discovery of directory/ bare-journal receipt");
+        assert!(
+            scoped
+                .transactions
+                .iter()
+                .any(|id| id.object == "directory/" && id.transaction == tx_dir)
         );
         assert!(
             disk.try_finish_and_finalize_prepared_delete_local("recovery", "directory/", tx_dir, &journal_dir, None)
