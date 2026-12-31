@@ -15,10 +15,11 @@ path = "src/lib.rs"
 
 [features]
 default = ["core", "s3-select"]
+heal = ["dep:rustfs-heal"]
 core = [
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
-    "dep:rustfs-heal",
+    "heal",
     "dep:rustfs-kms",
     "dep:rustfs-lifecycle",
     "dep:rustfs-notify",
