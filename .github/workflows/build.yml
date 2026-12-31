@@ -1167,6 +1167,11 @@ jobs:
       contents: write
       actions: read
     steps:
+      - name: Checkout source for release notes
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1181,8 +1186,22 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          cd release-artifacts
           TAG_VERSION="${TAG#v}"
+          BASE_TAG="${TAG_VERSION%%-*}"
+          BASE_SHA="$(git rev-parse --short "${BASE_TAG}^{commit}" 2>/dev/null || true)"
+          COMMIT_LIST="$(git log --no-merges --reverse --pretty=format:'- `%h` %s' "${BASE_TAG}..HEAD" 2>/dev/null || true)"
+          CONSOLE_LINE=""
+          if [[ -f .config/console.lock.json ]]; then
+            CONSOLE_LINE="$(python3 - <<'PYCONSOLE'
+          import json
+          with open(".config/console.lock.json") as fh:
+              d = json.load(fh)
+          print(f"Bundled Console: `{d['tag']}` (`{d['asset']}`, sha256 `{d['sha256']}`)")
+          PYCONSOLE
+          )"
+          fi
+
+          cd release-artifacts
           ASSETS=(
             "rustfs-linux-x86_64-gnu-v${TAG_VERSION}.zip"
             "rustfs-linux-x86_64-gnu-v${TAG_VERSION}.rpm"
@@ -1199,12 +1218,20 @@ jobs:
 
           NOTES_FILE="$(mktemp)"
           {
-            echo "Hotfix backports on top of RustFS 1.1.0 (6fcef9a75):"
+            if [[ -n "$BASE_SHA" ]]; then
+              echo "Hotfix backports on top of RustFS ${BASE_TAG} (\`${BASE_SHA}\`):"
+            else
+              echo "Hotfix release ${TAG}:"
+            fi
             echo ""
-            echo "- #10955: retry MRF startup checkpoint replay and handle legacy journal transient read errors."
-            echo "- #10950 / gateway#2005: preserve UTF-8 download names on presigned requests."
-            echo "- gateway#2017: stream large unsigned aws-chunked uploads under the RustFS profile (Gateway fork: stevapple/rustfs-gateway@0.77.1-hotfix.1 / 22800792)."
-            echo ""
+            if [[ -n "$COMMIT_LIST" ]]; then
+              echo "$COMMIT_LIST"
+              echo ""
+            fi
+            if [[ -n "$CONSOLE_LINE" ]]; then
+              echo "$CONSOLE_LINE"
+              echo ""
+            fi
             echo "Built from CI run ${RUN_ID} (glibc >= 2.34, Linux x86_64 + aarch64 GNU, profile=production):"
             echo '```'
             for arch in x86_64 aarch64; do
@@ -1218,11 +1245,11 @@ jobs:
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" -R "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$NOTES_FILE" --prerelease
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "RustFS ${TAG}" --notes-file "$NOTES_FILE" --prerelease
           else
             gh release create "$TAG" "${ASSETS[@]}" \
               -R "$GITHUB_REPOSITORY" \
-              --title "RustFS ${TAG} (Gateway #2005/#2017 + MRF #10955)" \
+              --title "RustFS ${TAG}" \
               --notes-file "$NOTES_FILE" \
               --prerelease
           fi
